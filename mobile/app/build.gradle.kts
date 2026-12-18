@@ -72,8 +72,8 @@ android {
         applicationId = "com.focsq"
         minSdk = 26
         targetSdk = 37
-        versionCode = 232
-        versionName = "2.0.0"
+        versionCode = 234
+        versionName = "2.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
