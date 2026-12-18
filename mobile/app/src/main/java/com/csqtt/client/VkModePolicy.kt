@@ -67,3 +67,25 @@ internal fun shouldConfirmAutoJsMode(
     !warningAcknowledged &&
         currentMode != CsqttConstants.VkAuth.MODE_AUTO_JS &&
         requestedMode == CsqttConstants.VkAuth.MODE_AUTO_JS
+
+/**
+ * Hash mode of a profile that never had an explicit mode selection. A profile without its
+ * own hashes inherits the VK token stored on this device and works in auto mode, so adding
+ * a new server does not ask for VK binding again (one VK login covers every profile slot).
+ */
+internal fun defaultVkHashModeForProfile(
+    storedMode: String?,
+    storedHashes: String?,
+    hasStoredVkToken: Boolean,
+): String = when (storedMode) {
+    "auto", CsqttConstants.VkAutoHash.MODE_AUTO_API ->
+        CsqttConstants.VkAutoHash.MODE_AUTO_API
+    CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
+        CsqttConstants.VkAutoHash.MODE_AUTO_JS
+    null -> if (storedHashes.isNullOrBlank() && hasStoredVkToken) {
+        CsqttConstants.VkAutoHash.MODE_AUTO_API
+    } else {
+        CsqttConstants.VkAutoHash.MODE_MANUAL
+    }
+    else -> CsqttConstants.VkAutoHash.MODE_MANUAL
+}

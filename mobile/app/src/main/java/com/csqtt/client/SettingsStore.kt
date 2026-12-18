@@ -266,6 +266,16 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         private val VK_ACCESS_TOKEN_ENCRYPTED = stringPreferencesKey("vk_access_token_encrypted")
         private val VK_ACCESS_TOKEN_USER_ID = stringPreferencesKey("vk_access_token_user_id")
 
+        // The VK access token is a VK account credential, not a server credential: one login
+        // covers every profile slot. These keys are device-wide (no profile suffix); the
+        // per-profile VK_ACCESS_TOKEN* keys survive only as a migration source and as a
+        // fallback for tokens imported from a csqtt:// link.
+        private val VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED =
+            stringPreferencesKey("vk_access_token_global_encrypted")
+        private val VK_ACCESS_TOKEN_USER_ID_GLOBAL =
+            stringPreferencesKey("vk_access_token_user_id_global")
+        private val VK_TOKEN_GLOBALIZED = booleanPreferencesKey("vk_token_globalized_v1")
+
         private val IS_WHITELIST = booleanPreferencesKey("is_whitelist")
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         private val EXTRA_WORKERS = booleanPreferencesKey("extra_workers")
@@ -646,20 +656,21 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
 
     val vkHashMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
-        val mode = prefs[getProfileKey(VK_HASH_MODE, profile)]
-        when (mode) {
-            "auto", CsqttConstants.VkAutoHash.MODE_AUTO_API ->
-                CsqttConstants.VkAutoHash.MODE_AUTO_API
-            CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
-                CsqttConstants.VkAutoHash.MODE_AUTO_JS
-            else -> CsqttConstants.VkAutoHash.MODE_MANUAL
-        }
+        defaultVkHashModeForProfile(
+            storedMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
+            storedHashes = prefs[getProfileKey(VK_HASHES, profile)],
+            hasStoredVkToken = hasStoredVkToken(prefs, profile),
+        )
     }
     val vkAccessToken: Flow<String> = dataStore.data.map { prefs ->
+        val globalToken = readGlobalVkToken(prefs)
+        if (globalToken.isNotBlank()) return@map globalToken
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile)
     }.onIo()
     val vkAccessTokenUserId: Flow<String> = dataStore.data.map { prefs ->
+        val globalUserId = prefs[VK_ACCESS_TOKEN_USER_ID_GLOBAL]
+        if (!globalUserId.isNullOrBlank()) return@map globalUserId
         val profile = prefs[ACTIVE_PROFILE] ?: 0
         prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] ?: ""
     }
@@ -827,13 +838,11 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
                 subscriptionUrl = prefs[getProfileKey(SUBSCRIPTION_URL, profile)] ?: "",
                 subscriptionTitle = prefs[getProfileKey(SUBSCRIPTION_TITLE, profile)] ?: "",
                 subscriptionPower = prefs[getProfileKey(SUBSCRIPTION_POWER, profile)] ?: 0,
-                vkHashMode = when (prefs[getProfileKey(VK_HASH_MODE, profile)]) {
-                    "auto", CsqttConstants.VkAutoHash.MODE_AUTO_API ->
-                        CsqttConstants.VkAutoHash.MODE_AUTO_API
-                    CsqttConstants.VkAutoHash.MODE_AUTO_JS ->
-                        CsqttConstants.VkAutoHash.MODE_AUTO_JS
-                    else -> CsqttConstants.VkAutoHash.MODE_MANUAL
-                },
+                vkHashMode = defaultVkHashModeForProfile(
+                    storedMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
+                    storedHashes = prefs[getProfileKey(VK_HASHES, profile)],
+                    hasStoredVkToken = hasStoredVkToken(prefs, profile),
+                ),
                 vkHashes = prefs[getProfileKey(VK_HASHES, profile)] ?: "",
                 vkAuthMode = prefs[getProfileKey(VK_AUTH_MODE, profile)]
                     ?: CsqttConstants.VkAuth.MODE_CALLS,
@@ -1258,6 +1267,7 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 migrateConnectionPasswordsToLocalStorage()
                 migrateSecretsToKeystore()
+                migrateVkTokenToGlobal()
                 migrateLegacyWhitelistMode()
                 migrateSubscriptionMeta()
                 migrateDeployServerNames()
@@ -1846,7 +1856,7 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
             prefs[getProfileKey(VK_HASH_MODE, profile)] = vkHashModeForAuthMode(
                 requestedAuthMode = normalized,
                 currentHashMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
-                hasVkToken = readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile).isNotBlank(),
+                hasVkToken = hasStoredVkToken(prefs, profile),
             )
         }
     }
@@ -1999,7 +2009,7 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
             val selection = normalizeVkModeSelection(
                 requestedAuthMode = nextAuthMode,
                 requestedHashMode = mode,
-                hasVkToken = readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile).isNotBlank(),
+                hasVkToken = hasStoredVkToken(prefs, profile),
             )
             prefs[getProfileKey(VK_AUTH_MODE, profile)] = selection.authMode
             prefs[getProfileKey(VK_HASH_MODE, profile)] = selection.hashMode
@@ -2008,18 +2018,32 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
 
     suspend fun saveVkAccessToken(token: String, userId: String) {
         dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
-            prefs.putSecret(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, token, profile)
-            prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)] = userId
+            // One VK login serves every profile slot: the token goes to the device-wide key
+            // and per-profile copies are dropped so a stale one cannot shadow it.
+            if (token.isBlank()) {
+                prefs.remove(VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED)
+                prefs.remove(VK_ACCESS_TOKEN_USER_ID_GLOBAL)
+            } else {
+                prefs[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED] = secureStore.encrypt(token)
+                prefs[VK_ACCESS_TOKEN_USER_ID_GLOBAL] = userId
+            }
+            for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+            }
         }
     }
 
     suspend fun clearVkAccessToken() {
         dataStore.edit { prefs ->
-            val profile = prefs[ACTIVE_PROFILE] ?: 0
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
-            prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+            prefs.remove(VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED)
+            prefs.remove(VK_ACCESS_TOKEN_USER_ID_GLOBAL)
+            for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+            }
         }
     }
 
@@ -2218,6 +2242,43 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         }
     }
 
+    /**
+     * The VK access token used to be stored per profile slot, so every newly added server
+     * asked for VK binding again even though one VK account serves every server. Move the
+     * token to the device-wide key (adopting the active profile's, then any other slot's)
+     * and drop the per-profile copies. Runs once; a token that cannot be decrypted is
+     * dropped like an unusable one — the user simply signs in to VK again.
+     */
+    private suspend fun migrateVkTokenToGlobal() {
+        val current = dataStore.data.first()
+        if (current[VK_TOKEN_GLOBALIZED] == true) return
+        dataStore.edit { prefs ->
+            if (prefs[VK_TOKEN_GLOBALIZED] == true) return@edit
+            if (prefs[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED].isNullOrBlank()) {
+                val active = prefs[ACTIVE_PROFILE] ?: CsqttConstants.Profiles.MIN_INDEX
+                val order = listOf(active) +
+                    (CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX)
+                        .filter { it != active }
+                for (profile in order) {
+                    val token = readSecret(prefs, VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, profile)
+                    if (token.isBlank()) continue
+                    prefs[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED] = secureStore.encrypt(token)
+                    val userId = prefs[getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile)].orEmpty()
+                    if (userId.isNotBlank()) {
+                        prefs[VK_ACCESS_TOKEN_USER_ID_GLOBAL] = userId
+                    }
+                    break
+                }
+            }
+            for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN, profile))
+                prefs.remove(getProfileKey(VK_ACCESS_TOKEN_USER_ID, profile))
+            }
+            prefs[VK_TOKEN_GLOBALIZED] = true
+        }
+    }
+
     private suspend fun migrateConnectionPasswordsToLocalStorage() {
         dataStore.edit { prefs ->
             for (profile in CsqttConstants.Profiles.MIN_INDEX..CsqttConstants.Profiles.MAX_INDEX) {
@@ -2299,6 +2360,27 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
         legacyKey: Preferences.Key<String>,
         profile: Int
     ): String = readSecretState(prefs, encryptedKey, legacyKey, profile).value
+
+    /** The device-wide VK token (no profile suffix). Empty when none is stored or unreadable. */
+    private fun readGlobalVkToken(prefs: Preferences): String =
+        resolveStoredSecret(
+            prefs[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED],
+            null,
+            secureStore::decrypt,
+        ).value
+
+    /**
+     * Whether a VK token is stored for this profile — the global one or a per-profile copy
+     * (a pre-globalization leftover or a token imported from a csqtt:// link). Presence-only
+     * check: no decryption, safe to call from flows that must stay cheap.
+     */
+    private fun hasStoredVkToken(
+        prefs: Preferences,
+        profile: Int,
+    ): Boolean =
+        !prefs[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED].isNullOrBlank() ||
+            !prefs[getProfileKey(VK_ACCESS_TOKEN_ENCRYPTED, profile)].isNullOrBlank() ||
+            !prefs[getProfileKey(VK_ACCESS_TOKEN, profile)].isNullOrBlank()
 
     private fun readSecretState(
         prefs: Preferences,
@@ -2494,9 +2576,10 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
                     if (deploy.has("secondary_vk_hash")) mutable[getProfileKey(SECONDARY_VK_HASH, p)] = deploy.getString("secondary_vk_hash")
                     if (deploy.has("vk_auth_mode")) mutable[getProfileKey(VK_AUTH_MODE, p)] = deploy.getString("vk_auth_mode")
                     if (deploy.has("vk_hash_mode")) mutable[getProfileKey(VK_HASH_MODE, p)] = deploy.getString("vk_hash_mode")
-                    // blank (every export before 2.5.2) leaves the stored token alone; exports no longer carry it
+                    // blank (every export before 2.5.2) leaves the stored token alone; exports no longer carry it.
+                    // An imported token is a VK account credential: it goes to the device-wide key.
                     deploy.optString("vk_access_token").takeIf { it.isNotBlank() }?.let {
-                        mutable.putSecret(VK_ACCESS_TOKEN_ENCRYPTED, VK_ACCESS_TOKEN, it, p)
+                        mutable[VK_ACCESS_TOKEN_GLOBAL_ENCRYPTED] = secureStore.encrypt(it)
                     }
                     if (deploy.has("workers_per_hash")) mutable[getProfileKey(WORKERS_PER_HASH, p)] = deploy.getInt("workers_per_hash")
                     if (deploy.has("extra_workers")) mutable[getProfileKey(EXTRA_WORKERS, p)] = deploy.getBoolean("extra_workers")
