@@ -583,11 +583,15 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
 
     val vkAuthMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
-        when (prefs[getProfileKey(VK_AUTH_MODE, profile)]) {
-            CsqttConstants.VkAuth.MODE_CAPTCHA -> CsqttConstants.VkAuth.MODE_CAPTCHA
-            CsqttConstants.VkAuth.MODE_AUTO_JS -> CsqttConstants.VkAuth.MODE_AUTO_JS
-            else -> CsqttConstants.VkAuth.MODE_CALLS
-        }
+        val hashMode = defaultVkHashModeForProfile(
+            storedMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
+            storedHashes = prefs[getProfileKey(VK_HASHES, profile)],
+            hasStoredVkToken = hasStoredVkToken(prefs, profile),
+        )
+        defaultVkAuthModeForProfile(
+            storedAuthMode = prefs[getProfileKey(VK_AUTH_MODE, profile)],
+            hashMode = hashMode,
+        )
     }
     val obfsMode: Flow<String> = dataStore.data.map { prefs ->
         val profile = prefs[ACTIVE_PROFILE] ?: 0
@@ -823,6 +827,11 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
     internal suspend fun readProfileConnectionSettings(profile: Int): ProfileConnectionSnapshot =
         dataStore.data.map { prefs ->
             val secret = readConnectionPasswordState(prefs, profile)
+            val effectiveVkHashMode = defaultVkHashModeForProfile(
+                storedMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
+                storedHashes = prefs[getProfileKey(VK_HASHES, profile)],
+                hasStoredVkToken = hasStoredVkToken(prefs, profile),
+            )
             ProfileConnectionSnapshot(
                 peer = prefs[getProfileKey(PEER, profile)] ?: "",
                 serverPeerPort = prefs[getProfileKey(SERVER_PEER_PORT, profile)]
@@ -838,14 +847,12 @@ private val DEPLOY_LAST_INSPECTION_PANEL = booleanPreferencesKey("deploy_last_in
                 subscriptionUrl = prefs[getProfileKey(SUBSCRIPTION_URL, profile)] ?: "",
                 subscriptionTitle = prefs[getProfileKey(SUBSCRIPTION_TITLE, profile)] ?: "",
                 subscriptionPower = prefs[getProfileKey(SUBSCRIPTION_POWER, profile)] ?: 0,
-                vkHashMode = defaultVkHashModeForProfile(
-                    storedMode = prefs[getProfileKey(VK_HASH_MODE, profile)],
-                    storedHashes = prefs[getProfileKey(VK_HASHES, profile)],
-                    hasStoredVkToken = hasStoredVkToken(prefs, profile),
-                ),
+                vkHashMode = effectiveVkHashMode,
                 vkHashes = prefs[getProfileKey(VK_HASHES, profile)] ?: "",
-                vkAuthMode = prefs[getProfileKey(VK_AUTH_MODE, profile)]
-                    ?: CsqttConstants.VkAuth.MODE_CALLS,
+                vkAuthMode = defaultVkAuthModeForProfile(
+                    storedAuthMode = prefs[getProfileKey(VK_AUTH_MODE, profile)],
+                    hashMode = effectiveVkHashMode,
+                ),
             )
         }.first()
 
