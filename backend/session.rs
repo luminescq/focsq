@@ -570,8 +570,14 @@ async fn install_session_ciphers(
         );
         return Ok(());
     }
+    let supports_ice = open_ice(writer, reader, config).await?;
     match run_dtls_handshake(writer, reader, config).await {
         Ok(keys) => {
+            let keys = if supports_ice {
+                crate::dtls::bind_password(&keys, if config.client_wrap_key != [0; 32] { &config.client_wrap_key } else { &config.wrap_key })
+            } else {
+                keys
+            };
             install_cipher_pair(shared, cipher_pair(keys)?);
             if config.id == 1 {
                 crate::log_error!("[СЕССИЯ #{}] SRTP: DTLS-SRTP включён", config.id);
@@ -595,6 +601,48 @@ async fn install_session_ciphers(
             }
         }
     }
+}
+
+// CSQTT 2.6 opens an endpoint after a password-authenticated ICE check. Older
+// servers ignore it, so continue with the existing handshake after a timeout.
+async fn open_ice(
+    writer: &mut TransportWriter,
+    reader: &mut TransportReader,
+    config: &SessionConfig,
+) -> Result<bool> {
+    let wrap_key = if config.client_wrap_key != [0; 32] {
+        &config.client_wrap_key
+    } else {
+        &config.wrap_key
+    };
+    let key = crate::ice::IceKey::of(wrap_key);
+    let mut ufrag = [0; crate::ice::UFRAG_LEN];
+    crate::ice::draw(&rand::random::<[u8; crate::ice::UFRAG_LEN]>(), &mut ufrag);
+    let pair = key.pair(ufrag, crate::ice::Look::Vk);
+    let tie_breaker = rand::random::<[u8; 8]>();
+    for _ in 0..3 {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let slot = u32::try_from(seconds / 60).unwrap_or(u32::MAX);
+        let id = crate::ice::client_transaction(&key, &rand::random::<[u8; 8]>(), slot);
+        let check = crate::ice::client_check(&pair, &id, &tie_breaker, 1, false, crate::ice::Look::Vk);
+        writer.send_bytes(&check).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        while let Ok(result) = tokio::time::timeout_at(deadline, reader.recv()).await {
+            let packet = result?;
+            if let Some(message) = crate::ice::Message::parse(packet.as_slice()) {
+                if message.kind == crate::ice::BINDING_SUCCESS
+                    && message.transaction == id
+                    && message.verify(&pair.ps)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn run_dtls_handshake(
